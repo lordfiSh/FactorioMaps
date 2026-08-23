@@ -88,7 +88,18 @@ def printErase(arg):
         pass
 
 
-def startGameAndReadGameLogs(results, condition, exeWithArgs, isSteam, tmpDir, pidBlacklist, rawTags, args):
+# What Factorio logs when it has given up and is showing a dialog that nobody
+# in a headless container will ever click away: a mod that failed to load
+# (its data or control stage), or one that threw while running. Each is
+# followed by untimestamped lines carrying the actual message.
+FATAL_GAME_ERRORS = (
+    "errored when running a required file",
+    "Failed to load mods",
+    "caused a non-recoverable error",
+)
+
+
+def startGameAndReadGameLogs(results, condition, exeWithArgs, isSteam, tmpDir, pidBlacklist, rawTags, gameErrors, args):
 
     pipeOut, pipeIn = os.pipe()
     p = subprocess.Popen(exeWithArgs, stdout=pipeIn)
@@ -96,6 +107,7 @@ def startGameAndReadGameLogs(results, condition, exeWithArgs, isSteam, tmpDir, p
     printingStackTraceback = False
     # TODO: keep printing multiline stuff until new print detected
     prevPrinted = False
+    collectingError = False
     def handleGameLine(line, isFirst):
         if isFirst and not re.match(r'^ *\d+\.\d{3} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d; Factorio (\d+\.\d+\.\d+) \(build (\d+), [^)]+\)$', line):
             suggestion = "maybe your version is outdated or too new?"
@@ -103,14 +115,24 @@ def startGameAndReadGameLogs(results, condition, exeWithArgs, isSteam, tmpDir, p
                 suggestion = "maybe your temp directory is on a ramdisk?"
             raise RuntimeError(f"Unrecognised output from factorio ({suggestion})\n\nOutput from factorio:\n{line}")
 
-        nonlocal prevPrinted
+        nonlocal prevPrinted, collectingError
         line = line.rstrip('\n')
         if re.match(r'^\ *\d+(?:\.\d+)? *[^\n]*$', line) is None:
+            if collectingError:
+                gameErrors.append(line)
             if prevPrinted:
                 printErase(line)
             return
 
         prevPrinted = False
+        collectingError = False
+
+        if any(marker in line for marker in FATAL_GAME_ERRORS):
+            gameErrors.append(line.strip())
+            collectingError = True
+            printErase("[GAME] %s" % line)
+            prevPrinted = True
+            return False
 
         m = re.match(r'^\ *\d+(?:\.\d+)? *Script *@__L0laapk3_FactorioMaps__\/data-final-fixes\.lua:\d+: FactorioMaps_Output_RawTagPaths:([^:]+):(.*)$', line, re.IGNORECASE)
         if m is not None:
@@ -302,18 +324,53 @@ def changeModlist(modpath: Path,newState: bool):
         json.dump(modlist, f, indent=2)
 
 
+def luaLiteral(value):
+    """Render a value json.load gave us as a Lua expression.
+
+    The two grammars agree on almost everything, so this used to be a pair of
+    regexes that swapped brackets for braces and turned `"key":` into
+    `["key"] =`. Where they disagree is inside strings: JSON writes a non-ASCII
+    character as `\\u00fc`, and Lua 5.2 has no `\\u` escape at all, so a map
+    tag reading "Müll" made `autorun.lua` fail to parse and the mod fail to
+    load. Building the literal from the parsed value sidesteps every such
+    mismatch at once — `\\/`, `\\b`, surrogate pairs — instead of patching the
+    one that bit.
+    """
+    if value is None:
+        return "nil"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return '"' + luaStringEscape(value) + '"'
+    if isinstance(value, list):
+        return "{" + ", ".join(map(luaLiteral, value)) + "}"
+    if isinstance(value, dict):
+        return "{" + ", ".join(
+            '["' + luaStringEscape(str(k)) + '"] = ' + luaLiteral(v)
+            for k, v in value.items()
+        ) + "}"
+    raise TypeError(f"cannot express {type(value).__name__} as Lua")
+
+
+def luaStringEscape(text: str):
+    # Lua source is bytes, and a UTF-8 character inside a quoted string is
+    # just bytes it does not look at - so only the quote, the backslash and
+    # control characters need escaping, and `\ddd` is the decimal form Lua
+    # 5.2 shares with 5.1, unlike `\xXX`.
+    return re.sub(
+        r'["\\\x00-\x1f\x7f]',
+        lambda m: {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r"}.get(m.group(0), "\\%03d" % ord(m.group(0))),
+        text,
+    )
+
+
 def convertJSONFileToLua(path: Path):
     if not path.is_file():
         return "{}"
     with path.open("r", encoding="utf-8") as f:
-        return re.sub(
-            r'"([^"]+)" *:',
-            lambda m: '["'+m.group(1)+'"] = ',
-            re.sub(
-                r'("(?:\\"|[^"])*")([^"]*)',
-                lambda m: m.group(1) + m.group(2).replace("[", "{").replace("]", "}"),
-                f.read()
-        ))
+        return luaLiteral(json.load(f))
 
 
 def saveIdentity(savePath: Path):
@@ -457,6 +514,18 @@ def auto(*args):
                     printErase("killed factorio")
 
         time.sleep(10)
+
+    def waitForGame(ready, gameErrors):
+        """Poll until ready() holds, unless the game has stopped to show an
+        error first. Before this, a mod that failed to load left Factorio
+        idling on its dialog and this script waiting for a file it would
+        never write, until whatever launched it lost patience."""
+        while not ready():
+            if len(gameErrors):
+                # the lines explaining the error trail the one announcing it
+                time.sleep(2)
+                raise RuntimeError("Factorio stopped with an error:\n" + "\n".join(gameErrors))
+            time.sleep(0.4)
 
     parser = argparse.ArgumentParser(description="FactorioMaps")
     daytime = parser.add_mutually_exclusive_group()
@@ -737,11 +806,12 @@ def auto(*args):
 
                     condition = mp.Condition()
                     results = manager.list()
+                    gameErrors = manager.list()
 
                     printErase("starting factorio")
                     startLogProcess = mp.Process(
                         target=startGameAndReadGameLogs,
-                        args=(results, condition, exeWithArgs, usedSteamLaunchHack, tmpDir, pidBlacklist, rawTags, args)
+                        args=(results, condition, exeWithArgs, usedSteamLaunchHack, tmpDir, pidBlacklist, rawTags, gameErrors, args)
                     )
                     startLogProcess.daemon = True
                     startLogProcess.start()
@@ -755,8 +825,7 @@ def auto(*args):
                     if pid is None:
                         raise Exception("pid error")
 
-                    while not datapath.exists():
-                        time.sleep(0.4)
+                    waitForGame(datapath.exists, gameErrors)
 
                     clearAutorun()
 
@@ -807,8 +876,7 @@ def auto(*args):
                         waitlocalfilename = os.path.join(args.basepath, outFolder, "Images", timestamp, surface, daytime, "done.txt")
                         if not os.path.exists(waitlocalfilename):
                             #print("waiting for done.txt")
-                            while not os.path.exists(waitlocalfilename):
-                                time.sleep(0.4)
+                            waitForGame(lambda: os.path.exists(waitlocalfilename), gameErrors)
 
 
 
@@ -864,7 +932,10 @@ def auto(*args):
                                     data["maps"][int(mapIndex)]["surfaces"][surfaceName]["links"][linkIndex]["path"] = link["path"]
                                     data["maps"][int(mapIndex)]["surfaces"][surfaceName]["links"][linkIndex]["zoom"]["min"] = link["zoom"]["min"]
                 destf.seek(0)
-                json.dump(data, destf)
+                # the mod wrote this file as plain UTF-8; keep it that way, or
+                # a tag like "Müll" comes back as \u00fc and autorun.lua
+                # cannot say it.
+                json.dump(data, destf, ensure_ascii=False)
                 destf.truncate()
             os.remove(os.path.join(workfolder, "mapInfo.out.json"))
 
@@ -997,7 +1068,7 @@ def auto(*args):
                 mapInfo["options"]["defaultTimestamp"] = args.default_timestamp
             mapInfo["generatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
             f.seek(0)
-            json.dump(mapInfo, f)
+            json.dump(mapInfo, f, ensure_ascii=False)
             f.truncate()
 
 

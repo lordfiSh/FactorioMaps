@@ -35,6 +35,10 @@ it wants one line per change, not prose.
 
 - **A stale chunk cache no longer gives every surface a snapshot of its own.** An existing entry could only ever be found through `chunkCache.json`. When that file was missing or out of step with `mapInfo.json` — a killed run, a moved output folder — an `--all-surfaces` capture appended one entry per surface, all claiming the same folder, and the tiles of each overwrote the last. `mapInfo.json` is now consulted directly. (#16)
 
+- **A map tag with a non-ASCII character no longer stops the mod from loading on every run after the first.** `auto.py` rewrote `mapInfo.json` with Python's default ASCII-escaping, turning a "ü" the mod had stored as UTF-8 into `\u00fc`, and then pasted that file into `autorun.lua` with a regex that never looked inside strings. Lua has no `\u` escape, so Factorio refused the mod and sat on the error dialog until the caller's timeout; `--no-tags` made no difference because the escape was already in the stored file. The file is now written as UTF-8 and the Lua is built from the parsed JSON, so maps already carrying the escape render again without a reset.
+
+- **A mod that fails to load ends the run with its error instead of hanging.** The script polled for a file Factorio was never going to write while the game idled on a dialog; it now watches the log for the lines Factorio prints when it stops on a mod error and raises with them.
+
 ## [5.0.3] — 2026-08-12
 
 ### Added

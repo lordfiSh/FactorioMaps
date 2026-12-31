@@ -11,6 +11,16 @@ click from the discussion saying *why*. Issue numbers refer to
 `updates.json` stays as it is: the game reads it to show the update notice, and
 it wants one line per change, not prose.
 
+## [Unreleased]
+
+### Changed
+
+- **Zoom generation skips empty areas of the map.** It builds lower zoom levels from occupied tiles, keeps intermediate pixels in memory and reuses earlier snapshots for unchanged areas. Render logs show the time spent on each processing stage. (#20)
+
+### Fixed
+
+- **A failed render reports its error and exits.** If the game rejects a mod or exits before capture, the renderer stops waiting for screenshots and preserves the error message when available. Worker failures also stop the render. (#20)
+
 ## [5.0.5] — 2026-08-23
 
 ### Fixed

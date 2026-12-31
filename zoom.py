@@ -1,39 +1,29 @@
 import json
-import math
 import multiprocessing as mp
 from argparse import Namespace
-from collections import namedtuple
+from collections import deque, namedtuple
+from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 import os
 from pathlib import Path
-from shutil import get_terminal_size as tsize
 from sys import platform as _platform
 
 import numpy
 import psutil
 from PIL import Image
-from turbojpeg import TurboJPEG
+from turbojpeg import TurboJPEG, TJPF_RGB
 
 from progress import Progress
 
 DEFAULTQUALITY = 80
 
 EXT = ".png"
-OUTEXT = ".jpg"     		# format='JPEG' is hardcoded in places, meed to modify those, too. Most parameters are not supported outside jpeg.
+OUTEXT = ".jpg"
 THUMBNAILEXT = ".png"
 
 BACKGROUNDCOLOR = (27, 45, 51)
-THUMBNAILSCALE = 2
 
 MINRENDERBOXSIZE = 8
-
-
-def printErase(arg):
-    try:
-        tsiz = tsize()[0]
-        print("\r{}{}\n".format(arg, " " * (tsiz*math.ceil(len(arg)/tsiz)-len(arg) - 1)), end="", flush=True)
-    except:
-        #raise
-        pass
 
 
 # the bundled libraries are 64 bit x86, fall back to a system libturbojpeg elsewhere
@@ -71,7 +61,7 @@ def loadTurboJpeg():
 jpeg = loadTurboJpeg()
 
 
-# Workers are started with a bare mp.Process and nothing sets a start method, so
+# Renderbox workers use mp.Process without a start method, so
 # they fork on linux and spawn everywhere else. A module level setting would be
 # inherited in the first case and silently reset to its default in the second —
 # producing a valid jpeg at the wrong size, on some platforms only. Encode
@@ -90,9 +80,7 @@ def saveCompress(img, path: Path, settings: EncodeSettings):
     if settings.noCompress:  # do not waste any time compressing the image
         return img.save(path, subsampling=0, quality=100)
 
-    outFile = path.open("wb")
-    outFile.write(jpeg.encode(numpy.array(img)[:, :, ::-1].copy(), quality=settings.quality))
-    outFile.close()
+    path.write_bytes(jpeg.encode(numpy.asarray(img), pixel_format=TJPF_RGB, quality=settings.quality))
 
 
 def simpleZoom(workQueue, settings: EncodeSettings):
@@ -204,96 +192,120 @@ def zoomRenderboxes(daytimeSurfaces, toppath, timestamp, subpath, args):
         p.join()
 
 
-def work(basepath, pathList, surfaceName, daytime, size, start, stop, last, chunk, keepLast=False, *, settings: EncodeSettings):
-    chunksize = 2 ** (start - stop)
-    if start > stop:
-        for k in range(start, stop, -1):
-            x = chunksize * chunk[0]
-            y = chunksize * chunk[1]
-            for j in range(y, y + chunksize, 2):
-                for i in range(x, x + chunksize, 2):
-
-                    coords = [(0, 0), (1, 0), (0, 1), (1, 1)]
-                    paths = [
-                        Path(
-                            basepath,
-                            pathList[0],
-                            surfaceName,
-                            daytime,
-                            str(k),
-                            str(i + coord[0]),
-                            str(j + coord[1]),
-                        ).with_suffix(EXT)
-                        for coord in coords
-                    ]
-
-                    if any(path.exists() for path in paths):
-
-                        if not Path(basepath, pathList[0], surfaceName, daytime, str(k - 1), str(i // 2)).exists():
-                            try:
-                                Path(basepath, pathList[0], surfaceName, daytime, str(k - 1), str(i // 2)).mkdir(parents=True)
-                            except OSError:
-                                pass
-
-                        isOriginal = []
-                        for m in range(len(coords)):
-                            isOriginal.append(paths[m].is_file())
-                            if not isOriginal[m]:
-                                for n in range(1, len(pathList)):
-                                    paths[m] = Path(basepath, pathList[n], surfaceName, daytime, str(k), str(i + coords[m][0]), str(j + coords[m][1])).with_suffix(OUTEXT)
-                                    if paths[m].is_file():
-                                        break
-
-                        result = Image.new("RGB", (size, size), BACKGROUNDCOLOR)
-
-                        images = []
-                        for m in range(len(coords)):
-                            if paths[m].is_file():
-                                img = Image.open(paths[m], mode="r").convert("RGB")
-                                result.paste(
-                                    box=(
-                                        coords[m][0] * size // 2,
-                                        coords[m][1] * size // 2,
-                                    ),
-                                    im=img.resize(
-                                        (size // 2, size // 2), Image.Resampling.LANCZOS
-                                    ),
-                                )
-
-                                if isOriginal[m]:
-                                    images.append((img, paths[m]))
-
-                        if k == last + 1:
-                            saveCompress(result, Path(basepath, pathList[0], surfaceName, daytime, str(k - 1), str(i // 2), str(j // 2)).with_suffix(OUTEXT), settings)
-                        if OUTEXT != EXT and (k != last + 1 or keepLast):
-                            result.save(Path(basepath, pathList[0], surfaceName, daytime, str(k - 1), str(i // 2), str(j // 2), ).with_suffix(EXT))
-
-                        if OUTEXT != EXT:
-                            for img, path in images:
-                                saveCompress(img, path.with_suffix(OUTEXT), settings)
-                                path.unlink()
-
-            chunksize = chunksize // 2
-    elif stop == last:
-        path = Path(basepath, pathList[0], surfaceName, daytime, str(start), str(chunk[0]), str(chunk[1]))
-        img = Image.open(path.with_suffix(EXT), mode="r").convert("RGB")
-        saveCompress(img, path.with_suffix(OUTEXT), settings)
-        path.with_suffix(EXT).unlink()
+def parent(position):
+    # Floor division also puts tiles -2 and -1 in the same parent.
+    return position[0] // 2, position[1] // 2
 
 
-def thread(basepath, pathList, surfaceName, daytime, size, start, stop, last, allChunks, counter, resultQueue, keepLast=False, *, settings: EncodeSettings):
-    #print(start, stop, chunks)
-    while True:
-        with counter.get_lock():
-            i = counter.value - 1
-            if i < 0:
-                return
-            counter.value = i
-        chunk = allChunks[i]
-        work(basepath, pathList, surfaceName, daytime, size, start, stop, last, chunk, keepLast, settings=settings)
-        resultQueue.put(True)
+def tileOrder(tiles, depth):
+    """Walk the occupied branches depth first so siblings stay consecutive."""
+    if depth <= 0:
+        yield from tiles
+        return
+    groups = {}
+    for position in tiles:
+        groups.setdefault(parent(position), []).append(position)
+    for position in tileOrder(groups, depth - 1):
+        yield from groups[position]
 
 
+def bufferedMap(pool, function, items, limit):
+    # Executor.map eagerly submits the entire iterable on Python < 3.14.
+    # Limit the decoded images held between levels, preserving sibling order.
+    pending = deque()
+    for item in items:
+        pending.append(pool.submit(function, item))
+        if len(pending) >= limit:
+            yield pending.popleft().result()
+    while pending:
+        yield pending.popleft().result()
+
+
+def composeTile(folders, z, x, y, size, children):
+    image = Image.new("RGB", (size, size), BACKGROUNDCOLOR)
+    half = size // 2
+    for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        child = (2 * x + dx, 2 * y + dy)
+        quadrant = children.get(child)
+        if quadrant is None and len(folders) > 1:
+            # ref.py removes unchanged screenshots. Fill just those holes
+            # from the newest snapshot containing the child.
+            relative = Path(str(z + 1), str(child[0]), str(child[1]) + OUTEXT)
+            for folder in folders[1:]:
+                previous = folder / relative
+                if previous.is_file():
+                    with Image.open(previous) as source:
+                        quadrant = source.convert("RGB").resize((half, half), Image.Resampling.LANCZOS)
+                    break
+        if quadrant is not None:
+            image.paste(quadrant, (dx * half, dy * half))
+    return image
+
+
+def zoomSurface(folders, minimum, maximum, thumbnailPath, workers, settings):
+    bar = Progress("zoom")
+    deepest = folders[0] / str(maximum)
+    tiles = [(int(column.name), int(tile.stem))
+             for column in deepest.iterdir() if column.is_dir()
+             for tile in column.glob("*" + EXT)]
+    if not tiles:
+        bar.done()
+        return
+
+    x, y = tiles[0]
+    with Image.open(deepest / str(x) / (str(y) + EXT)) as source:
+        size = source.width
+
+    depth = maximum - minimum
+    if thumbnailPath:
+        minX, maxX = min(x for x, _ in tiles), max(x for x, _ in tiles)
+        minY, maxY = min(y for _, y in tiles), max(y for _, y in tiles)
+        width = max(1, (maxX - minX + 1) * size >> depth)
+        height = max(1, (maxY - minY + 1) * size >> depth)
+        thumbnail = Image.new("RGB", (width, height), BACKGROUNDCOLOR)
+
+    def renderLevel(z):
+        """Stream lossless quadrants to the level above, writing only final JPEGs."""
+        def render(item):
+            (x, y), children = item
+            path = folders[0] / str(z) / str(x) / str(y)
+            if z == maximum:
+                with Image.open(path.with_suffix(EXT)) as source:
+                    image = source.convert("RGB")
+            else:
+                image = composeTile(folders, z, x, y, size, children)
+                path.parent.mkdir(parents=True, exist_ok=True)
+
+            saveCompress(image, path.with_suffix(OUTEXT), settings)
+            if z == maximum:
+                path.with_suffix(EXT).unlink()
+            if z > minimum:
+                image = image.resize((size // 2, size // 2), Image.Resampling.LANCZOS)
+            return (x, y), image
+
+        if z == maximum:
+            jobs = ((pos, None) for pos in tileOrder(tiles, depth))
+        else:
+            siblings = groupby(renderLevel(z + 1), key=lambda tile: parent(tile[0]))
+            jobs = ((pos, dict(group)) for pos, group in siblings)
+
+        # Only the caller requests more work. Even a single worker never
+        # waits for another job in its own pool. Prefetch less near the root.
+        limit = max(2, (2 * workers) >> (maximum - z))
+        for done, tile in enumerate(bufferedMap(pool, render, jobs, limit), 1):
+            if z == maximum:
+                bar.update(0.98 * done / len(tiles))
+            yield tile
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for (x, y), image in renderLevel(minimum):
+            if thumbnailPath:
+                offset = (x * size + ((-minX * size) >> depth), y * size + ((-minY * size) >> depth))
+                thumbnail.paste(image, offset)
+
+    if thumbnailPath:
+        thumbnail.save(thumbnailPath)
+    bar.done()
 
 
 def zoom(
@@ -305,199 +317,33 @@ def zoom(
     needsThumbnail: bool = True,
     args: Namespace = Namespace(),
 ):
-
     psutil.Process(os.getpid()).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
 
     workFolder = basepath if basepath else Path(__file__, "..", "..", "..", "script-output", "FactorioMaps").resolve()
-
     topPath = Path(workFolder, outFolder)
-    dataPath = Path(topPath, "mapInfo.json")
-    imagePath = Path(topPath, "Images")
-    maxthreads = args.zoomthreads if args.zoomthreads else args.maxthreads
+    imagePath = topPath / "Images"
+    workers = args.zoomthreads or args.maxthreads
+    with (topPath / "mapInfo.json").open(encoding="utf-8") as f:
+        maps = json.load(f)["maps"]
 
-    with dataPath.open("r", encoding="utf-8") as f:
-        data = json.load(f)
-    for mapIndex, map in enumerate(data["maps"]):
-        if timestamp is None or map["path"] == timestamp:
-            for surfaceName, surface in map["surfaces"].items():
-                if surfaceReference is None or surfaceName == surfaceReference:
-                    maxzoom = surface["zoom"]["max"]
-                    minzoom = surface["zoom"]["min"]
+    for index, snapshot in enumerate(maps):
+        if timestamp is not None and snapshot["path"] != timestamp:
+            continue
+        surfaces = snapshot["surfaces"]
+        for name, surface in surfaces.items():
+            if surfaceReference is not None and name != surfaceReference:
+                continue
+            daytimes = [key for key in ("day", "night") if key in surface]
+            for daytime in daytimes:
+                if daytimeReference is not None and daytime != daytimeReference:
+                    continue
+                folders = [imagePath / str(m["path"]) / name / daytime for m in reversed(maps[:index + 1])]
+                maximum = surface["zoom"]["max"]
+                if (folders[0] / str(maximum - 1)).is_dir():
+                    continue
 
-                    daytimes = []
-                    if "day" in surface:
-                        daytimes.append("day")
-                    if "night" in surface:
-                        daytimes.append("night")
-                    for daytime in daytimes:
-                        if daytimeReference is None or daytime == daytimeReference:
-                            if not Path(topPath, "Images", str(map["path"]), surfaceName, daytime, str(maxzoom - 1)).is_dir():
-
-                                bar = Progress("zoom")
-
-                                generateThumbnail = (
-                                    needsThumbnail
-                                    and mapIndex == len(data["maps"]) - 1
-                                    and surfaceName
-                                    == (
-                                        "nauvis"
-                                        if "nauvis" in map["surfaces"]
-                                        else sorted(map["surfaces"].keys())[0]
-                                    )
-                                    and daytime == daytimes[0]
-                                )
-
-                                allBigChunks = {}
-                                minX = float("inf")
-                                maxX = float("-inf")
-                                minY = float("inf")
-                                maxY = float("-inf")
-                                imageSize: int = None
-                                for xStr in Path(imagePath, str(map["path"]), surfaceName, daytime, str(maxzoom)).iterdir():
-                                    x = int(xStr.name)
-                                    minX = min(minX, x)
-                                    maxX = max(maxX, x)
-                                    for yStr in Path(imagePath, str(map["path"]), surfaceName, daytime, str(maxzoom), xStr).iterdir():
-                                        if imageSize is None:
-                                            imageSize = Image.open(Path(imagePath, str(map["path"]), surfaceName, daytime, str(maxzoom), xStr, yStr), mode="r").size[0]
-                                        y = int(yStr.stem)
-                                        minY = min(minY, y)
-                                        maxY = max(maxY, y)
-                                        allBigChunks[
-                                            (
-                                                x >> maxzoom-minzoom,
-                                                y >> maxzoom-minzoom,
-                                            )
-                                        ] = True
-
-                                if len(allBigChunks) <= 0:
-                                    continue
-
-                                pathList = []
-                                for otherMapIndex in range(mapIndex, -1, -1):
-                                    pathList.append(str(data["maps"][otherMapIndex]["path"]))
-
-                                threadsplit = 0
-                                while 4**threadsplit * len(allBigChunks) < maxthreads:
-                                    threadsplit = threadsplit + 1
-                                threadsplit = min(max(maxzoom - minzoom - 3, 0), threadsplit + 3)
-                                allChunks = []
-                                for pos in list(allBigChunks):
-                                    for i in range(2**threadsplit):
-                                        for j in range(2**threadsplit):
-                                            allChunks.append(
-                                                (
-                                                    pos[0] * (2**threadsplit) + i,
-                                                    pos[1] * (2**threadsplit) + j,
-                                                )
-                                            )
-
-                                threads = min(len(allChunks), maxthreads)
-                                processes = []
-                                originalSize = len(allChunks)
-
-                                # print(("%s %s %s %s" % (pathList[0], str(surfaceName), daytime, pathList)))
-                                # print(("%s-%s (total: %s):" % (start, stop + threadsplit, len(allChunks))))
-                                counter = mp.Value("i", originalSize)
-                                resultQueue = mp.Queue()
-                                for _ in range(0, threads):
-                                    p = mp.Process(
-                                        target=thread,
-                                        kwargs={"settings": encodeSettings(args)},
-                                        args=(
-                                            imagePath,
-                                            pathList,
-                                            surfaceName,
-                                            daytime,
-                                            imageSize,
-                                            maxzoom,
-                                            minzoom + threadsplit,
-                                            minzoom,
-                                            allChunks,
-                                            counter,
-                                            resultQueue,
-                                            generateThumbnail,
-                                        ),
-                                    )
-                                    p.start()
-                                    processes.append(p)
-
-                                doneSize = 0
-                                for _ in range(originalSize):
-                                    resultQueue.get(True)
-                                    doneSize += 1
-                                    bar.update(float(doneSize) / originalSize * 0.98)
-
-                                for p in processes:
-                                    p.join()
-
-                                if threadsplit > 0:
-                                    # print(("finishing up: %s-%s (total: %s)" % (stop + threadsplit, stop, len(allBigChunks))))
-                                    processes = []
-                                    i = len(allBigChunks) - 1
-                                    for chunk in list(allBigChunks):
-                                        p = mp.Process(
-                                            target=work,
-                                            kwargs={"settings": encodeSettings(args)},
-                                            args=(
-                                                imagePath,
-                                                pathList,
-                                                surfaceName,
-                                                daytime,
-                                                imageSize,
-                                                minzoom + threadsplit,
-                                                minzoom,
-                                                minzoom,
-                                                chunk,
-                                                generateThumbnail,
-                                            ),
-                                        )
-                                        i = i - 1
-                                        p.start()
-                                        processes.append(p)
-                                    for p in processes:
-                                        p.join()
-
-                                if generateThumbnail:
-                                    printErase("generating thumbnail")
-                                    minzoompath = Path(
-                                        imagePath,
-                                        str(map["path"]),
-                                        surfaceName,
-                                        daytime,
-                                        str(minzoom),
-                                    )
-
-                                    if imageSize is None:
-                                        raise Exception("Missing imageSize for thumbnail generation")
-
-                                    thumbnail = Image.new(
-                                        "RGB",
-                                        (
-                                            (maxX - minX + 1) * imageSize >> maxzoom-minzoom,
-                                            (maxY - minY + 1) * imageSize >> maxzoom-minzoom,
-                                        ),
-                                        BACKGROUNDCOLOR,
-                                    )
-                                    bigMinX = minX >> maxzoom-minzoom
-                                    bigMinY = minY >> maxzoom-minzoom
-                                    xOffset = ((bigMinX * imageSize << maxzoom-minzoom) - minX * imageSize) >> maxzoom-minzoom
-                                    yOffset = ((bigMinY * imageSize << maxzoom-minzoom) - minY * imageSize) >> maxzoom-minzoom
-                                    for chunk in list(allBigChunks):
-                                        path = Path(minzoompath, str(chunk[0]), str(chunk[1])).with_suffix(EXT)
-                                        thumbnail.paste(
-                                            box=(
-                                                xOffset + (chunk[0] - bigMinX) * imageSize,
-                                                yOffset + (chunk[1] - bigMinY) * imageSize,
-                                            ),
-                                            im=Image.open(path, mode="r")
-                                            .convert("RGB")
-                                            .resize((imageSize, imageSize), Image.Resampling.LANCZOS),
-                                        )
-
-                                        if OUTEXT != EXT:
-                                            path.unlink()
-
-                                    thumbnail.save(Path(imagePath, "thumbnail" + THUMBNAILEXT))
-
-                                bar.done()
+                thumbnail = None
+                if (needsThumbnail and index == len(maps) - 1 and daytime == daytimes[0]
+                        and name == ("nauvis" if "nauvis" in surfaces else min(surfaces))):
+                    thumbnail = imagePath / ("thumbnail" + THUMBNAILEXT)
+                zoomSurface(folders, surface["zoom"]["min"], maximum, thumbnail, workers, encodeSettings(args))

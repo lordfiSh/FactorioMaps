@@ -49,3 +49,6 @@ jobs:
         # zoom imports libturbojpeg at module level and the bundled build is
         # x86-64, which is what this runner is.
         run: python -c "import auto, crop, ref, zoom, progress, updateLib; print('imports ok')"
+
+      - name: Test tile generation and timeline reuse
+        run: python -m unittest discover -s tests

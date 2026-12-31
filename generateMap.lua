@@ -183,7 +183,7 @@ function fm.generateMap(data)
 		TAG = 8,
 	}
 
-	local allGridString = ""
+	local gridEntries = {}
 	if not surfaceWasScanned then
 
 		log("[info]Surface prescan " .. fm.savename .. fm.autorun.filePath .. "/" .. fm.currentSurface.name)
@@ -427,7 +427,7 @@ function fm.generateMap(data)
 		-- build gridstring
 		for gridKey, grid in pairs(allGrid) do
 			if grid.old == nil then
-				allGridString = allGridString .. gridKey .. " " .. BASE64:sub(grid.scan+1, grid.scan+1) .. "|"
+				gridEntries[#gridEntries + 1] = gridKey .. " " .. BASE64:sub(grid.scan+1, grid.scan+1)
 			end
 		end
 	end
@@ -587,7 +587,7 @@ function fm.generateMap(data)
 		if fm.autorun.chunkCache[fm.autorun.tick] == nil then
 			fm.autorun.chunkCache[fm.autorun.tick] = {}
 		end
-		fm.autorun.chunkCache[fm.autorun.tick][fm.currentSurface.name] = allGridString:sub(1, -2)
+		fm.autorun.chunkCache[fm.autorun.tick][fm.currentSurface.name] = table.concat(gridEntries, "|")
 		helpers.write_file(basePath .. "chunkCache.json", prettyjson(fm.autorun.chunkCache), false, data.player_index)
 	
 	end
@@ -605,7 +605,7 @@ function fm.generateMap(data)
 
 
 
-	local cropText = ""
+	local cropLines = {"v2"}
 	local function capture(positionTable, surface, path)
 		local box = { positionTable[1].x, positionTable[1].y, positionTable[2].x, positionTable[2].y } -- -X -Y X Y
 		local initialBox = { box[1], box[2], box[3], box[4] }
@@ -623,7 +623,7 @@ function fm.generateMap(data)
 			end
 		end
 		if box[1] < positionTable[1].x or box[2] < positionTable[1].y or box[3] > positionTable[2].x or box[4] > positionTable[2].y then
-			cropText = cropText .. "\n" .. (positionTable[1].x - box[1])*pixelsPerTile .. " " .. (positionTable[1].y - box[2])*pixelsPerTile .. " " .. (positionTable[2].x - positionTable[1].x)*pixelsPerTile .. " " .. (positionTable[2].y - positionTable[1].y)*pixelsPerTile .. " " .. string.format("%x", corners[1] + 2*corners[2] + 4*corners[3] + 8*corners[4]) .. " " .. path
+			cropLines[#cropLines + 1] = (positionTable[1].x - box[1])*pixelsPerTile .. " " .. (positionTable[1].y - box[2])*pixelsPerTile .. " " .. (positionTable[2].x - positionTable[1].x)*pixelsPerTile .. " " .. (positionTable[2].y - positionTable[1].y)*pixelsPerTile .. " " .. string.format("%x", corners[1] + 2*corners[2] + 4*corners[3] + 8*corners[4]) .. " " .. path
 		end
 
 		game.take_screenshot({
@@ -692,6 +692,6 @@ function fm.generateMap(data)
 	
 	
 	helpers.write_file(basePath .. "mapInfo.json", json(fm.autorun.mapInfo), false, data.player_index)
-	helpers.write_file(subPath .. "crop.txt", "v2" .. cropText, false, data.player_index)
+	helpers.write_file(subPath .. "crop.txt", table.concat(cropLines, "\n"), false, data.player_index)
 	
 end

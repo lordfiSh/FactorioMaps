@@ -86,9 +86,34 @@ were written at, and a folder holding snapshots written at different qualities i
 fine — the cross-referencing step compares against an uncompressed screenshot, so
 it is unaffected.
 
-# Result folder estimates
-You can expect the resulting folders to take up approx. (very rough estimate) 15 times the savefile size per timestamp per daytime for day images and 10 times for night images. The intermediate total disk usage will be much higher, 10 times the final result or more. If this is a problem for you, go put a +1 on [#46](https://github.com/L0laapk3/FactorioMaps/issues/46).
-Of course the processing time depends very heavely on your system specs, but a rough estimate is an hour per timestamp per daytime per 50 MB of savefile.
+# Render time and disk usage
+
+For a quick first look at a save, render a separate output folder with
+`python auto.py --dayonly --surface=nauvis --max-zoom=19 preview savename`.
+Use a fresh folder when changing capture resolution. A full render still needs the
+graphical client to take every selected screenshot. Switching to day only skips the
+second launch and capture pass.
+
+The logs show the surface and lighting pass, then timings for each processing step.
+
+* **crop** trims screenshots around lamps and poles. It can overlap screenshot capture.
+* **ref** checks new screenshots against the timeline and keeps changed tiles and any
+  neighbours needed at their edges. The first snapshot has no previous tiles to compare.
+* **zoom** builds lower levels from those tiles and fills unchanged quadrants from the
+  newest snapshot that has them. It passes lossless pixels between levels in memory.
+  Only the final JPEGs and the sharing thumbnail are written during this step.
+
+As a rough estimate for a first snapshot, allow about 15 times the save size for day
+tiles and 10 times for night tiles. The initial PNGs still need temporary disk space
+on top of the final result. The zoom worker limit is
+`--zoomthreads`, falling back to `--maxthreads`. Changing it leaves the quality and
+tile layout unchanged. A render that reports `Failed to load mods` needs the mod or
+client version corrected before retrying. Check the dependency lines in the error.
+A running server may still have an older mod loaded after a ZIP update.
+
+Run `python -m unittest discover -s tests` after installing the dependencies to check
+tile output, timeline reuse and client failure handling. The tests use generated tiles
+and a simulated client and require no Factorio account.
 
 # Hosting this on a server
 If you wish to host your map for other people to a server, you need to take into account the following considerations: (You can change these once in `index.html.template` and they will be used for all future snapshots.)

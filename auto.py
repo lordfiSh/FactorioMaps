@@ -37,6 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from shutil import copy, copytree
 from shutil import get_terminal_size as tsize
 from shutil import rmtree
@@ -101,8 +102,11 @@ FATAL_GAME_ERRORS = (
 
 def startGameAndReadGameLogs(results, condition, exeWithArgs, isSteam, tmpDir, pidBlacklist, rawTags, gameErrors, args):
 
-    pipeOut, pipeIn = os.pipe()
-    p = subprocess.Popen(exeWithArgs, stdout=pipeIn)
+    # This process owns the client. Keeping a second write end here used
+    # to prevent EOF after a mod error, leaving the exited client a zombie
+    # and the coordinator waiting forever for its PID to disappear.
+    p = subprocess.Popen(exeWithArgs, stdout=subprocess.PIPE, universal_newlines=True,
+                         encoding="utf-8", errors="replace")
 
     printingStackTraceback = False
     # TODO: keep printing multiline stuff until new print detected
@@ -157,7 +161,7 @@ def startGameAndReadGameLogs(results, condition, exeWithArgs, isSteam, tmpDir, p
         return False
 
 
-    with os.fdopen(pipeOut, 'r') as pipef:
+    with p.stdout as pipef:
 
         if isSteam:
             printErase("using steam launch hack")
@@ -186,7 +190,10 @@ def startGameAndReadGameLogs(results, condition, exeWithArgs, isSteam, tmpDir, p
         with condition:
             condition.notify()
 
-        psutil.Process(pid).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == 'nt' else 10)
+        try:
+            psutil.Process(pid).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == 'nt' else 10)
+        except psutil.NoSuchProcess:
+            pass  # A fast startup failure may already have left output to read.
 
         isFirstLine = True
         if isSteam:
@@ -203,10 +210,12 @@ def startGameAndReadGameLogs(results, condition, exeWithArgs, isSteam, tmpDir, p
                         isFirstLine = False
 
         else:
-            while True:
-                line = pipef.readline().rstrip("\n")
-                printingStackTraceback = handleGameLine(line, isFirstLine)
+            for line in pipef:
+                printingStackTraceback = handleGameLine(line.rstrip("\n"), isFirstLine)
                 isFirstLine = False
+            code = p.wait()
+            if not gameErrors:
+                gameErrors.append(f"Factorio exited (code {code}) before completing the capture.")
 
 
 def checkUpdate(reverseUpdateTest:bool = False):
@@ -495,25 +504,32 @@ def qualityArg(value: str):
 def auto(*args):
 
     lock = threading.Lock()
-    def kill(pid, onlyStall=False):
-        if pid:
-            with lock:
-                if not onlyStall and psutil.pid_exists(pid):
 
+    def kill(pid, onlyStall=False):
+        if not pid:
+            return
+
+        with lock:
+            if not onlyStall:
+                try:
+                    process = psutil.Process(pid)
                     if os.name == 'nt':
                         subprocess.check_call(("taskkill", "/pid", str(pid)), stdout=subprocess.DEVNULL, shell=True)
                     else:
-                        try:
-                            psutil.Process(pid).terminate()
-                        except psutil.NoSuchProcess:
-                            pass
-
-                    while psutil.pid_exists(pid):
-                        time.sleep(0.1)
-
+                        process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except psutil.TimeoutExpired:
+                        # Keep cleanup bounded even when a dialog ignores SIGTERM.
+                        if process.status() != psutil.STATUS_ZOMBIE:
+                            process.kill()
                     printErase("killed factorio")
+                except psutil.NoSuchProcess:
+                    pass
 
-        time.sleep(10)
+        # Steam needs time to notice the exit before another launch.
+        if isSteam:
+            time.sleep(10)
 
     def waitForGame(ready, gameErrors):
         """Poll until ready() holds, unless the game has stopped to show an
@@ -521,11 +537,15 @@ def auto(*args):
         idling on its dialog and this script waiting for a file it would
         never write, until whatever launched it lost patience."""
         while not ready():
-            if len(gameErrors):
-                # the lines explaining the error trail the one announcing it
-                time.sleep(2)
-                raise RuntimeError("Factorio stopped with an error:\n" + "\n".join(gameErrors))
+            checkGame(gameErrors)
             time.sleep(0.4)
+
+    def checkGame(gameErrors):
+        if gameErrors or not startLogProcess.is_alive():
+            # The lines explaining the error trail the one announcing it.
+            startLogProcess.join(timeout=2)
+            reason = "\n".join(gameErrors) or "The Factorio log reader exited unexpectedly."
+            raise RuntimeError("Factorio stopped with an error:\n" + reason)
 
     parser = argparse.ArgumentParser(description="FactorioMaps")
     daytime = parser.add_mutually_exclusive_group()
@@ -669,7 +689,9 @@ def auto(*args):
 
     psutil.Process(os.getpid()).nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS if os.name == 'nt' else 5)
 
-    workthread = None
+    pending = None
+    pid = None
+    isSteam = None
 
     workfolder = Path(args.basepath, foldername).resolve()
     try:
@@ -721,6 +743,7 @@ def auto(*args):
     ###########################################
 
     datapath = Path(workfolder, "latest.txt")
+    background = ThreadPoolExecutor(max_workers=1)
 
     try:
 
@@ -817,7 +840,10 @@ def auto(*args):
                     startLogProcess.start()
 
                     with condition:
-                        condition.wait()
+                        while not results and startLogProcess.is_alive():
+                            condition.wait(timeout=0.5)
+                    if not results:
+                        raise RuntimeError("Failed to launch Factorio. Check the client path and log.")
                     isSteam, pid = results[:]
 
                     if isSteam is None:
@@ -855,68 +881,51 @@ def auto(*args):
                     killThread.daemon = True
                     killThread.start()
 
-                    if workthread and workthread.is_alive():
-                        #print("waiting for workthread")
-                        workthread.join()
+                    if pending is not None:
+                        # Propagate failures from the previous pass before
+                        # allowing another pass to touch the same indexes.
+                        pending.result()
+                        pending = None
 
-                    timestamp = None
                     daytimeSurfaces = {}
                     for jindex, screenshot in enumerate(latest):
                         outFolder, timestamp, surface, daytime = list(map(lambda s: s.replace("|", " "), screenshot.split(" ")))
                         outFolder = outFolder.replace("/", " ")
-                        print(f"Processing {outFolder}/{'/'.join([timestamp, surface, daytime])} ({len(latest) * index + jindex + 1 + daytimeIndex} of {len(latest) * len(saveGames) * len(daytimes)})")
+                        job = (index * len(daytimes) + daytimeIndex) * len(latest) + jindex + 1
+                        print(f"Processing {outFolder}/{timestamp}/{surface}/{daytime} ({job} of {len(latest) * len(saveGames) * len(daytimes)})", flush=True)
 
-                        if daytime in daytimeSurfaces:
-                            daytimeSurfaces[daytime].append(surface)
-                        else:
-                            daytimeSurfaces[daytime] = [surface]
+                        daytimeSurfaces.setdefault(daytime, []).append(surface)
 
-                        #print("Cropping %s images" % screenshot)
-                        crop(outFolder, timestamp, surface, daytime, args.basepath, args)
-                        waitlocalfilename = os.path.join(args.basepath, outFolder, "Images", timestamp, surface, daytime, "done.txt")
-                        if not os.path.exists(waitlocalfilename):
-                            #print("waiting for done.txt")
-                            waitForGame(lambda: os.path.exists(waitlocalfilename), gameErrors)
+                        folder = Path(args.basepath, outFolder, "Images", timestamp, surface, daytime)
+                        crop(outFolder, timestamp, surface, daytime, args.basepath, args, checkGame=lambda: checkGame(gameErrors))
+                        waitForGame((folder / "done.txt").exists, gameErrors)
 
-
-
-                        def refZoom():
-                            needsThumbnail = index + 1 == len(saveGames)
-                            #print("Crossreferencing %s images" % screenshot)
+                        # Only the last surface can overlap the next game launch.
+                        # Bind its inputs now, before the next iteration reuses them.
+                        def refZoom(outFolder, timestamp, surface, daytime, needsThumbnail, renderboxes):
                             ref(outFolder, timestamp, surface, daytime, args.basepath, args)
-                            #print("downsampling %s images" % screenshot)
                             zoom(outFolder, timestamp, surface, daytime, args.basepath, needsThumbnail, args)
-
-                            if jindex == len(latest) - 1:
+                            if renderboxes:
                                 print("zooming renderboxes", timestamp)
-                                zoomRenderboxes(daytimeSurfaces, workfolder, timestamp, Path(args.basepath, firstOutFolder, "Images"), args)
+                                zoomRenderboxes(renderboxes, workfolder, timestamp, Path(args.basepath, outFolder, "Images"), args)
 
-                        if screenshot != latest[-1]:
-                            refZoom()
-                        else:
-                            startLogProcess.terminate()
-
-                            # I have receieved a bug report from feidan in which he describes what seems like that this doesnt kill factorio?
-
+                        lastSurface = jindex == len(latest) - 1
+                        lastSave = index == len(saveGames) - 1
+                        jobArgs = (outFolder, timestamp, surface, daytime, lastSave,
+                                   daytimeSurfaces if lastSurface else None)
+                        if lastSurface:
                             onlyStall = isKilled[0]
                             isKilled[0] = True
                             kill(pid, onlyStall)
+                            startLogProcess.join(timeout=2)
+                            if startLogProcess.is_alive():
+                                startLogProcess.terminate()
+                            pid = None
 
-                            if savename == saveGames[-1] and daytimeIndex == len(daytimes) - 1:
-                                refZoom()
-
-                            else:
-                                workthread = threading.Thread(target=refZoom)
-                                workthread.daemon = True
-                                workthread.start()
-
-
-
-
-
-
-
-
+                        if lastSurface and not (lastSave and daytimeIndex == len(daytimes) - 1):
+                            pending = background.submit(refZoom, *jobArgs)
+                        else:
+                            refZoom(*jobArgs)
 
         if os.path.isfile(os.path.join(workfolder, "mapInfo.out.json")):
             print("generating mapInfo.json")
@@ -1135,7 +1144,6 @@ def auto(*args):
 
     except KeyboardInterrupt:
         print("keyboardinterrupt")
-        kill(pid)
         raise
 
     finally:
@@ -1145,6 +1153,7 @@ def auto(*args):
         except:
             pass
 
+        background.shutdown()
         clearAutorun()
 
         changeModlist(args.mod_path, False)

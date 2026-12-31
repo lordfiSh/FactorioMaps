@@ -43,7 +43,7 @@ def test(paths):
     return sum(ImageStat.Stat(diff).sum2) > treshold
 
 
-def compare(path, basePath, new, progressQueue):
+def compare(path, basePath, new):
     testResult = False
     try:
         testResult = test((os.path.join(basePath, new, *path[1:]), os.path.join(basePath, *path).replace(ext, outext)))
@@ -58,8 +58,6 @@ def compare(path, basePath, new, progressQueue):
         traceback.print_exc()
         print("\n")
         raise
-    finally:
-        progressQueue.put(True, True)
     return (testResult, path[1:])
 
 def compareRenderbox(renderbox, basePath, new):
@@ -140,7 +138,6 @@ def ref(
 
 
 
-    pool = mp.Pool(processes=maxthreads)
 
     with open(dataPath, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -188,7 +185,7 @@ def ref(
                     z = surface["zoom"]["max"]
 
 
-                    dayImages = []
+                    dayImages = set()
 
                     newComparedSurfaces.append((surfaceName, daytime))
 
@@ -213,7 +210,9 @@ def ref(
                                         continue
                                     #(surfaceName, daytime, z, str(x+1), str(y+1) + ext)
                                     key = (surfaceName, daytime, str(z), int(pathSplit[4]), int(os.path.splitext(pathSplit[5])[0]))
-                                    value = split[2]
+                                    # v2 writes x, y, width, height, corner mask, path.
+                                    # The width (usually 512) has no corner bits.
+                                    value = split[4]
 
                                 cropList[key] = int(value, 16) | cropList.get(key, 0) if combinePrevious else int(value, 16)
 
@@ -253,7 +252,7 @@ def ref(
 
                             with Path(topPath, "Images", newMap["path"], surfaceName, "day", "ref.txt").open("r", encoding="utf-8") as f:
                                 for line in f:
-                                    dayImages.append(tuple(line.rstrip("\n").split(" ", 2)))
+                                    dayImages.add(tuple(line.rstrip("\n").split(" ", 2)))
 
 
                         allDayImages[surfaceName] = dayImages
@@ -279,30 +278,30 @@ def ref(
         if args.verbose: print("found %s new images" % len(keepList))
         if len(compareList) > 0:
             if args.verbose: print("comparing %s existing images" % len(compareList))
-            m = mp.Manager()
-            progressQueue = m.Queue()
-            #compare(compareList[0], treshold=treshold, basePath=os.path.join(topPath, "Images"), new=str(newMap["path"]), progressQueue=progressQueue)
-            workers = pool.map_async(partial(compare, basePath=os.path.join(topPath, "Images"), new=str(newMap["path"]), progressQueue=progressQueue), compareList, 128)
-            doneSize = 0
+            # Each result is its own progress signal. A failed batch must
+            # raise here, never leave us waiting for a missing queue message.
+            worker = partial(compare, basePath=os.path.join(topPath, "Images"), new=str(newMap["path"]))
             bar = Progress("ref ")
-            for i in range(len(compareList)):
-                progressQueue.get(True)
-                doneSize += 1
-                bar.update(float(doneSize) / len(compareList))
-            workers.wait()
-            resultList = workers.get()
-
-            newList = [x[1] for x in [x for x in resultList if x[0]]]
-            firstRemoveList += [x[1] for x in [x for x in resultList if not x[0]]]
+            newList = []
+            with mp.Pool(processes=maxthreads) as pool:
+                for done, (different, coord) in enumerate(pool.imap(worker, compareList, chunksize=16), 1):
+                    (newList if different else firstRemoveList).append(coord)
+                    bar.update(done / len(compareList))
             if args.verbose: print("found %s changed in %s images" % (len(newList), len(compareList)))
             keepList += newList
             bar.done()
 
 
         if args.verbose: print("scanning %s chunks for neighbour cropping" % len(firstRemoveList))
-        resultList = pool.map(partial(neighbourScan, keepList=keepList, cropList=cropList), firstRemoveList, 64)
-        neighbourList = [x[1] for x in [x for x in resultList if x[0]]]
-        removeList = [x[1] for x in [x for x in resultList if not x[0]]]
+        # Test the original changed tiles only. Including neighbours as we
+        # go would spread the change across a whole row of identical tiles.
+        # This also avoids sending both indexes to every batch of workers.
+        kept = set(keepList)
+        neighbourList = []
+        removeList = []
+        for coord in firstRemoveList:
+            needed, _ = neighbourScan(coord, kept, cropList)
+            (neighbourList if needed else removeList).append(coord)
         if args.verbose: print("keeping %s neighbouring images" % len(neighbourList))
 
 
@@ -335,10 +334,7 @@ def ref(
                     allImageIndex[coord[0]] = {}
                 if coord[1] not in allImageIndex[coord[0]]:
                     allImageIndex[coord[0]][coord[1]] = {}
-                if y not in allImageIndex[coord[0]][coord[1]]:
-                    allImageIndex[coord[0]][coord[1]][y] = [x]
-                elif x not in allImageIndex[coord[0]][coord[1]][y]:
-                    allImageIndex[coord[0]][coord[1]][y].append(x)
+                allImageIndex[coord[0]][coord[1]].setdefault(y, set()).add(x)
 
 
 
@@ -385,7 +381,11 @@ def ref(
 
 
             compareList = compareList.values()
-            resultList = pool.map(partial(compareRenderbox, basePath=os.path.join(topPath, "Images"), new=str(newMap["path"])), compareList, 16)
+            resultList = []
+            if compareList:
+                worker = partial(compareRenderbox, basePath=os.path.join(topPath, "Images"), new=str(newMap["path"]))
+                with mp.Pool(processes=maxthreads) as pool:
+                    resultList = pool.map(worker, compareList, 16)
 
             count = 0
             for (isDifferent, path, oldPath, links) in resultList:

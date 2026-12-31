@@ -1,4 +1,5 @@
 import sys
+from time import monotonic
 from shutil import get_terminal_size as tsize
 
 
@@ -13,6 +14,7 @@ class Progress:
 
     def __init__(self, label, stepPercent=5):
         self.label = label
+        self.started = monotonic()
         self.stepPercent = stepPercent
         self.lastPercent = -stepPercent
         self.interactive = sys.stdout.isatty()
@@ -35,4 +37,4 @@ class Progress:
         if self.interactive:
             print(f"\r{self.label} {100:5.1f}% [{'=' * (tsize()[0] - 15)}]")
         else:
-            print(f"{self.label} 100.0% done", flush=True)
+            print(f"{self.label} 100.0% done in {monotonic() - self.started:.1f}s", flush=True)

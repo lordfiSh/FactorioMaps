@@ -1,97 +1,69 @@
-import multiprocessing as mp
 import os
 import time
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from shutil import get_terminal_size as tsize
 
 import psutil
 from PIL import Image
 
 from progress import Progress
 
-ext = ".png"
 
-
-def work(line, folder, progressQueue):
-    arg = line.rstrip("\n").split(" ", 5)
-    path = Path(folder, arg.pop(5))
-    arg = list(map(int, arg[:4]))
-    top, left, width, height = arg
+def work(line, folder, complete):
+    fields = line.rstrip("\n").split(" ", 5)
+    path = folder / fields[5]
+    x, y, width, height = map(int, fields[:4])
     try:
-        Image.open(path).convert("RGB").crop(
-            (top, left, top + width, left + height)
-        ).save(path)
-    except IOError:
-        progressQueue.put(False, True)
+        with Image.open(path) as source:
+            cropped = source.convert("RGB").crop((x, y, x + width, y + height))
+    except OSError:
+        # The game writes screenshots while this pass is running. Once it
+        # has written done.txt, a missing or damaged file is a real error.
+        if complete:
+            raise
         return line
-    except:
-        progressQueue.put(False, True)
-        import traceback
 
-        traceback.print_exc()
-        pass
-        return False
-    progressQueue.put(True, True)
-    return False
+    # These are temporary inputs to ref/zoom. A low PNG compression level
+    # keeps identical pixels and avoids spending CPU on a short-lived file.
+    cropped.save(path, compress_level=1)
+    return None
 
 
-def crop(outFolder, timestamp, surface, daytime, basePath=None, args: Namespace = Namespace()):
-
+def crop(outFolder, timestamp, surface, daytime, basePath=None, args: Namespace = Namespace(), checkGame=None):
     psutil.Process(os.getpid()).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
 
-    subname = Path(timestamp, surface, daytime)
-    toppath = Path(
-        basePath if basePath else Path(__file__, "..", "..", "..", "script-output", "FactorioMaps").resolve(),
-        outFolder,
-    )
-
-    imagePath = Path(toppath, "Images")
-
-    datapath = Path(imagePath, subname, "crop.txt")
-    maxthreads = args.cropthreads if args.cropthreads else args.maxthreads
-
+    base = basePath or Path(__file__, "..", "..", "..", "script-output", "FactorioMaps").resolve()
+    imagePath = Path(base, outFolder, "Images")
+    folder = imagePath / timestamp / surface / daytime
+    datapath = folder / "crop.txt"
     while not datapath.exists():
+        if checkGame:
+            checkGame()
         time.sleep(1)
 
     bar = Progress("crop")
-
-    files = []
     with datapath.open("r", encoding="utf-8") as data:
-        assert data.readline().rstrip("\n") == "v2"
-        for line in data:
-            files.append(line)
+        if data.readline().rstrip("\n") != "v2":
+            raise ValueError(f"Unrecognised crop list: {datapath}")
+        files = list(data)
 
-    pool = mp.Pool(processes=maxthreads)
-
-    m = mp.Manager()
-    progressQueue = m.Queue()
     originalSize = len(files)
     doneSize = 0
-
-    try:
-        while len(files) > 0:
-            workers = pool.map_async(
-                partial(work, folder=imagePath, progressQueue=progressQueue),
-                files,
-                128,
-            )
-            for _ in range(len(files)):
-                if progressQueue.get(True):
+    with ThreadPoolExecutor(max_workers=args.cropthreads or args.maxthreads) as pool:
+        while files:
+            worker = partial(work, folder=imagePath, complete=(folder / "done.txt").is_file())
+            retry = []
+            for pending in pool.map(worker, files):
+                if pending is None:
                     doneSize += 1
-                    bar.update(float(doneSize) / originalSize)
-            workers.wait()
-            files = [x for x in workers.get() if x]
-            if len(files) > 0:
-                time.sleep(10 if len(files) > 1000 else 1)
-        bar.done()
-    except KeyboardInterrupt:
-
-        time.sleep(0.2)
-        print(f"Keyboardinterrupt caught with {len(files)} files left.")
-        if len(files) < 40:
-            for line in files:
-                print(line)
-
-        raise
+                    bar.update(doneSize / originalSize)
+                else:
+                    retry.append(pending)
+            files = retry
+            if files:
+                if checkGame and not (folder / "done.txt").is_file():
+                    checkGame()
+                time.sleep(1)
+    bar.done()
